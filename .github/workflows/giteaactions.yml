@@ -1,0 +1,342 @@
+# Managed by GiteaActions v1
+# GitHub-hosted runners may only build, test, deploy or publish software associated with the workflow repository. Public workflows and run metadata are visible. https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions
+name: GiteaActions
+run-name: GA-${{ inputs.ticket }}
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        required: true
+        type: string
+permissions:
+  id-token: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 245
+    steps:
+      - name: Execute isolated build
+        env:
+          GA_GATEWAY: 'https://build.chuqi.yun'
+          GA_WORKER_SHA: '2e7058b857f7dde13068ba990282a71fc93b8f6905ab2f72c03e9086ec50d27e'
+          GA_TICKET: ${{ inputs.ticket }}
+        shell: bash
+        run: |
+          python3 - <<'GA_AGENT'
+          """Embedded in the managed GitHub workflow. Requires Python 3.12+ on Ubuntu."""
+          import hashlib
+          import http.client
+          import json
+          import os
+          from pathlib import Path
+          import queue
+          import re
+          import secrets
+          import socket
+          import ssl
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import threading
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          
+          
+          opener = urllib.request.build_opener(NoRedirect)
+          limit = 512 * 1024 * 1024
+          
+          
+          class TransferError(RuntimeError):
+              """Only fixed stage names and error codes may cross into build logs."""
+          
+              def __init__(self, stage, summary):
+                  super().__init__(summary)
+                  self.stage = stage
+          
+          
+          def transfer_reason(error, stage):
+              if isinstance(error, urllib.error.HTTPError):
+                  retry = error.code in (408, 429, 500, 502, 503, 504)
+                  return f"HTTP {error.code}", retry or (error.code == 404 and stage == "claim")
+              reason = getattr(error, "reason", error)
+              if isinstance(reason, socket.gaierror):
+                  return "DNS lookup failed", True
+              if isinstance(reason, TimeoutError):
+                  return "timeout", True
+              if isinstance(reason, ssl.SSLCertVerificationError):
+                  return "TLS certificate verification failed", False
+              if isinstance(reason, http.client.IncompleteRead):
+                  return "incomplete response", True
+              if isinstance(reason, ConnectionError):
+                  return "connection failed", True
+              if isinstance(error, urllib.error.URLError):
+                  return "network unavailable", True
+              return "I/O error", False
+          
+          
+          def request(url, token, method="GET", body=None, headers=None, output=None, *, stage):
+              values = {"Authorization": "Bearer " + token, **(headers or {})}
+              if isinstance(body, dict):
+                  values["Content-Type"] = "application/json"
+                  body = json.dumps(body).encode()
+              if isinstance(body, Path):
+                  values["Content-Length"] = str(body.stat().st_size)
+              # Keep the same claim key, event sequence or artifact digest on retries.
+              attempts = 8 if stage in ("oidc", "claim", "worker", "source") else 5
+              for attempt in range(1, attempts + 1):
+                  stream = body.open("rb") if isinstance(body, Path) else None
+                  try:
+                      req = urllib.request.Request(url, stream or body, values, method=method)
+                      with opener.open(req, timeout=90 if output or stream else 25) as response:
+                          if output is None:
+                              data = response.read(32 * 1024 * 1024 + 1)
+                              if len(data) > 32 * 1024 * 1024:
+                                  raise ValueError("response too large")
+                              if getattr(response, "length", None):
+                                  raise http.client.IncompleteRead(b"", response.length)
+                              return data
+                          with output.open("wb") as f:
+                              while block := response.read(1024 * 1024):
+                                  if f.tell() + len(block) > limit:
+                                      raise ValueError("object too large")
+                                  f.write(block)
+                              if getattr(response, "length", None):
+                                  raise http.client.IncompleteRead(b"", response.length)
+                          return
+                  except (OSError, http.client.IncompleteRead) as err:
+                      reason, retry = transfer_reason(err, stage)
+                      if isinstance(err, urllib.error.HTTPError):
+                          err.close()
+                      summary = f"stage={stage} attempt={attempt}/{attempts} reason={reason}"
+                      if not retry or attempt == attempts:
+                          raise TransferError(stage, summary) from None
+                  finally:
+                      if stream:
+                          stream.close()
+                  delay = min(20, 2 ** (attempt - 1)) + secrets.randbelow(1000) / 1000
+                  print(f"GiteaActions retry: {summary} delay={delay:.1f}s", flush=True)
+                  time.sleep(delay)
+          
+          
+          def digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          
+          
+          def git(*args, cwd=None):
+              return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.DEVNULL,
+                                             env={"PATH": os.environ["PATH"], "GIT_TERMINAL_PROMPT": "0",
+                                                  "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}).strip().decode()
+          
+          
+          def checkout(plan, base, key, work):
+              source = work.parent / "source"
+              request(base + "source", key, output=source, stage="source")
+              if digest(source) != plan["Digest"]:
+                  raise ValueError("invalid source digest")
+              if plan["Source"] == "bundle":
+                  git("clone", "-b", "main", str(source), str(work))
+                  git("remote", "remove", "origin", cwd=work)
+              elif plan["Source"] == "snapshot":
+                  with tarfile.open(source, "r:gz") as archive:
+                      total = 0
+                      for entry in archive:
+                          total += entry.size
+                          if total > 3 * 1024**3 or not (entry.isfile() or entry.isdir() or entry.issym()):
+                              raise ValueError("invalid archive")
+                          archive.extract(entry, work, filter="data")
+              else:
+                  raise ValueError("unknown source type")
+              if plan["Source"] != "snapshot" and git("rev-parse", "HEAD", cwd=work) != plan["SHA"]:
+                  raise ValueError("commit mismatch")
+              if (work / ".gitmodules").exists():
+                  raise ValueError("submodules unsupported")
+              for path in work.rglob("*"):
+                  if not path.is_symlink() and path.is_file() and path.stat().st_size < 1024:
+                      if path.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1"):
+                          raise ValueError("LFS unsupported")
+          
+          
+          def stream(process, emit):
+              rows = queue.Queue(512)
+          
+              def reader():
+                  try:
+                      while line := process.stdout.readline(8192):
+                          rows.put(line.decode(errors="replace").rstrip("\r\n"))
+                  finally:
+                      rows.put(None)
+          
+              threading.Thread(target=reader, daemon=True).start()
+              pending, size = [], 0
+              deadline = time.monotonic() + .2
+              while True:
+                  try:
+                      row = rows.get(timeout=max(0, deadline - time.monotonic()))
+                  except queue.Empty:
+                      row = False
+                  if isinstance(row, str):
+                      pending.append(row)
+                      size += len(json.dumps(row))
+                  if row is None or size >= 64000 or len(pending) >= 128 or time.monotonic() >= deadline:
+                      if pending:
+                          emit(pending)
+                          pending, size = [], 0
+                      deadline = time.monotonic() + .2
+                  if row is None:
+                      return process.wait()
+          
+          
+          def artifact(work, name, base, key):
+              root = work / name
+              if root.is_symlink() or not root.is_dir():
+                  raise ValueError("expected artifact directory")
+              path = work.parent / "output.tar.gz"
+              total = 0
+              with tarfile.open(path, "w:gz") as out:
+                  for item in root.rglob("*"):
+                      if item.is_symlink() or not (item.is_file() or item.is_dir()):
+                          raise ValueError("invalid artifact entry")
+                      total += item.stat().st_size
+                      if total > limit:
+                          raise ValueError("artifact too large")
+                      out.add(item, arcname=item.relative_to(work), recursive=False)
+              if path.stat().st_size > limit:
+                  raise ValueError("artifact too large")
+              request(base + "artifact", key, "PUT", path, {"X-SHA256": digest(path)}, stage="artifact")
+          
+          
+          def step_directory(work, directory):
+              # Check at step start because earlier commands can create or replace directories.
+              relative = Path(directory)
+              if relative.anchor or ".." in relative.parts or "\\" in directory:
+                  return None
+              current = work
+              for part in relative.parts:
+                  current = current / part
+                  if current.is_symlink() or not current.is_dir():
+                      return None
+              return (Path("/workspace") / relative).as_posix()
+          
+          
+          def build(plan, base, key, work):
+              seq = 0
+              container = "ga-" + secrets.token_hex(12)
+              quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              index = 0
+          
+              def event(kind, lines=None):
+                  nonlocal seq
+                  seq += 1
+                  request(base + "event", key, "POST",
+                          {"Seq": seq, "Step": index, "Kind": kind, "Lines": lines or []}, stage="event")
+          
+              try:
+                  event("start")
+                  checkout(plan, base, key, work)
+                  event("log", ["Preparing isolated build container"])
+                  subprocess.run(["docker", "run", "-d", "--name", container, "--cap-drop=ALL",
+                                  "--dns-option=attempts:4", "--dns-option=timeout:3",
+                                  "--security-opt=no-new-privileges", "--pids-limit=1024",
+                                  "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
+                                  "-e", "CI=true", "-e", "GITHUB_SHA=" + plan["SHA"],
+                                  "-e", "GITHUB_REPOSITORY=" + plan["Repository"],
+                                  "-e", "GITHUB_WORKSPACE=/workspace", "-e", "GITEA_WORKSPACE=/workspace",
+                                  "-v", f"{work}:/workspace", "-w", "/workspace",
+                                  "--entrypoint", "sleep", plan["Image"], "infinity"], check=True, **quiet)
+                  event("success")
+                  for index, step in enumerate(plan["Steps"][1:], 1):
+                      event("start")
+                      directory = step_directory(work, step.get("WorkingDirectory", ""))
+                      if directory is None:
+                          event("failure", ["working-directory must exist inside the repository without symlinks"])
+                          return 1
+                      args = ["docker", "exec", "-i", "-w", directory]
+                      for name, value in (step["Env"] or {}).items():
+                          args.extend(["-e", name + "=" + value])
+                      shell = ["sh", "-e"] if step["Shell"] == "sh" else ["bash", "-eo", "pipefail"]
+                      with tempfile.TemporaryFile() as script:
+                          script.write(step["Run"].encode())
+                          script.seek(0)
+                          proc = subprocess.Popen(args + [container] + shell, stdin=script,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                          try:
+                              code = stream(proc, lambda lines: event("log", lines))
+                          finally:
+                              if proc.poll() is None:
+                                  proc.kill()
+                                  proc.wait()
+                              proc.stdout.close()
+                      if code:
+                          event("failure", [f"exit code {code}"])
+                          return 1
+                      if index == len(plan["Steps"]) - 1 and plan["Artifact"]:
+                          subprocess.run(["docker", "stop", "-t", "1", container], check=True, **quiet)
+                          artifact(work, plan["Artifact"], base, key)
+                      event("success")
+                  return 0
+              except TransferError as error:
+                  if error.stage != "event":
+                      event("failure", ["Agent error: " + str(error)])
+                  raise
+              except Exception as error:
+                  event("failure", ["Agent error: " + type(error).__name__])
+                  return 1
+              finally:
+                  subprocess.run(["docker", "rm", "-f", container], **quiet)
+          
+          
+          def main():
+              stage = "configuration"
+              try:
+                  gateway, ticket = os.environ["GA_GATEWAY"], os.environ["GA_TICKET"]
+                  if not re.fullmatch("[a-f0-9]{64}", ticket):
+                      raise ValueError("invalid ticket")
+                  base = gateway + "/v1/" + ticket + "/"
+                  stage = "oidc"
+                  oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + urllib.parse.quote(gateway, safe="")
+                  token = json.loads(request(oidc_url, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], stage=stage))["value"]
+                  stage = "claim"
+                  key = secrets.token_hex(32)
+                  plan = json.loads(request(base + "claim", token, "POST", headers={"X-Session-Key": key}, stage=stage))
+                  with tempfile.TemporaryDirectory() as temp:
+                      if "Native" in plan:
+                          stage = "worker"
+                          binary = Path(temp) / "worker"
+                          request(base + "worker", key, output=binary, stage=stage)
+                          if digest(binary) != os.environ["GA_WORKER_SHA"]:
+                              print("GiteaActions failed: stage=worker reason=digest mismatch")
+                              return 1
+                          binary.chmod(0o700)
+                          stage = "execute"
+                          task = plan["Native"]
+                          task.update(Gateway=gateway, Ticket=ticket, Key=key, Image=plan["Image"])
+                          code = subprocess.run([str(binary)], input=json.dumps(task).encode(),
+                                                env={"PATH": os.environ["PATH"], "HOME": temp},
+                                                cwd=temp, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL).returncode
+                          if code:
+                              print(f"GiteaActions failed: stage=execute worker_exit={code}")
+                          return code
+                      stage = "execute"
+                      work = Path(temp) / "work"
+                      work.mkdir()
+                      return build(plan, base, key, work)
+              except TransferError as exc:
+                  print("GiteaActions failed:", exc)
+              except Exception as exc:
+                  print(f"GiteaActions failed: stage={stage} reason={type(exc).__name__}")
+              return 1
+          
+          
+          if __name__ == "__main__":
+              sys.exit(main())
+          GA_AGENT
