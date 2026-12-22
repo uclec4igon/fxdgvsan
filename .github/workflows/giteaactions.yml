@@ -17,17 +17,32 @@ on:
           - ubuntu-22.04
           - ubuntu-26.04
           - ubuntu-slim
+          - ubuntu-22.04-arm
+          - ubuntu-24.04-arm
+          - ubuntu-26.04-arm
+          - windows-latest
+          - windows-2022
+          - windows-2025
+          - windows-2025-vs2026
+          - windows-11-arm
+          - windows-11-vs2026-arm
+          - macos-15-intel
+          - macos-26-intel
+          - macos-latest
+          - macos-15
+          - macos-26
+          - xcode-27
 permissions:
   id-token: write
 jobs:
   build:
-    runs-on: ${{ contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04","ubuntu-26.04","ubuntu-slim"]'), inputs.platform) && inputs.platform || 'giteaactions-invalid-platform' }}
+    runs-on: ${{ contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04","ubuntu-26.04","ubuntu-slim","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-15-intel","macos-26-intel","macos-latest","macos-15","macos-26","xcode-27"]'), inputs.platform) && inputs.platform || 'giteaactions-invalid-platform' }}
     timeout-minutes: 245
     steps:
       - name: Execute isolated build
         env:
           GA_GATEWAY: 'https://build.chuqi.yun'
-          GA_WORKER_SHA: ${{ fromJSON('{"ubuntu-22.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-24.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-26.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-latest":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-slim":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba"}')[inputs.platform] }}
+          GA_WORKER_SHA: ${{ fromJSON('{"macos-15":"117a72eb74f3468d088ceba6ddade874088e189dc99adaf2b423b45fdc18b93e","macos-15-intel":"882933c1338b76fa9794cf66e0a2c023c34dd45052b65dda1ccfb25c70d4ab49","macos-26":"117a72eb74f3468d088ceba6ddade874088e189dc99adaf2b423b45fdc18b93e","macos-26-intel":"882933c1338b76fa9794cf66e0a2c023c34dd45052b65dda1ccfb25c70d4ab49","macos-latest":"117a72eb74f3468d088ceba6ddade874088e189dc99adaf2b423b45fdc18b93e","ubuntu-22.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-22.04-arm":"2c532eae7c6aa92d7a0eda65e7f3635a89fb31b5320f01dc04e6dcc735be6608","ubuntu-24.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-24.04-arm":"2c532eae7c6aa92d7a0eda65e7f3635a89fb31b5320f01dc04e6dcc735be6608","ubuntu-26.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-26.04-arm":"2c532eae7c6aa92d7a0eda65e7f3635a89fb31b5320f01dc04e6dcc735be6608","ubuntu-latest":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-slim":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","windows-11-arm":"f274a01ce37cd42fe5fec17414e3c3ede8e1dfcfb80c57894c74cfeb6c4abeed","windows-11-vs2026-arm":"f274a01ce37cd42fe5fec17414e3c3ede8e1dfcfb80c57894c74cfeb6c4abeed","windows-2022":"1b9224e4d77dc136e7470de6d74261b9eada78baee20bdbcf7f708afbf486052","windows-2025":"1b9224e4d77dc136e7470de6d74261b9eada78baee20bdbcf7f708afbf486052","windows-2025-vs2026":"1b9224e4d77dc136e7470de6d74261b9eada78baee20bdbcf7f708afbf486052","windows-latest":"1b9224e4d77dc136e7470de6d74261b9eada78baee20bdbcf7f708afbf486052","xcode-27":"117a72eb74f3468d088ceba6ddade874088e189dc99adaf2b423b45fdc18b93e"}')[inputs.platform] }}
           GA_PLATFORM: ${{ inputs.platform }}
           GA_TICKET: ${{ inputs.ticket }}
         shell: bash
