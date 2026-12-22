@@ -8,22 +8,34 @@ on:
       ticket:
         required: true
         type: string
+      platform:
+        required: true
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04
+          - ubuntu-22.04
+          - ubuntu-26.04
+          - ubuntu-slim
 permissions:
   id-token: write
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04","ubuntu-26.04","ubuntu-slim"]'), inputs.platform) && inputs.platform || 'giteaactions-invalid-platform' }}
     timeout-minutes: 245
     steps:
       - name: Execute isolated build
         env:
           GA_GATEWAY: 'https://build.chuqi.yun'
-          GA_WORKER_SHA: '2e7058b857f7dde13068ba990282a71fc93b8f6905ab2f72c03e9086ec50d27e'
+          GA_WORKER_SHA: ${{ fromJSON('{"ubuntu-22.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-24.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-26.04":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-latest":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba","ubuntu-slim":"091a786ba7f2e431fc6e7aba9138156b168da48377447955fb6f111c61ca2eba"}')[inputs.platform] }}
+          GA_PLATFORM: ${{ inputs.platform }}
           GA_TICKET: ${{ inputs.ticket }}
         shell: bash
         run: |
-          python3 - <<'GA_AGENT'
-          """Embedded in the managed GitHub workflow. Requires Python 3.12+ on Ubuntu."""
+          py=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then py=python; fi
+          "$py" - <<'GA_AGENT'
+          """Bootstrap the managed workflow on GitHub-hosted runners."""
           import hashlib
           import http.client
           import json
@@ -294,6 +306,22 @@ jobs:
                   subprocess.run(["docker", "rm", "-f", container], **quiet)
           
           
+          def worker_env(temp):
+              # The host executor passes its environment to job steps. Keep the outer
+              # workflow's credentials and command files out of that environment.
+              env = {"PATH": os.environ["PATH"], "HOME": temp, "TMPDIR": temp}
+              if sys.platform == "win32":
+                  for name in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMDATA",
+                               "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+                               "PROCESSOR_ARCHITECTURE", "PSMODULEPATH", "NUMBER_OF_PROCESSORS"):
+                      if name in os.environ:
+                          env[name] = os.environ[name]
+                  env.update(USERPROFILE=temp, TEMP=temp, TMP=temp,
+                             APPDATA=str(Path(temp) / "AppData" / "Roaming"),
+                             LOCALAPPDATA=str(Path(temp) / "AppData" / "Local"))
+              return env
+          
+          
           def main():
               stage = "configuration"
               try:
@@ -307,10 +335,13 @@ jobs:
                   stage = "claim"
                   key = secrets.token_hex(32)
                   plan = json.loads(request(base + "claim", token, "POST", headers={"X-Session-Key": key}, stage=stage))
+                  platform = plan.get("Platform", "ubuntu-latest")
+                  if platform != os.environ.get("GA_PLATFORM", platform):
+                      raise ValueError("platform mismatch")
                   with tempfile.TemporaryDirectory() as temp:
                       if "Native" in plan:
                           stage = "worker"
-                          binary = Path(temp) / "worker"
+                          binary = Path(temp) / ("worker.exe" if sys.platform == "win32" else "worker")
                           request(base + "worker", key, output=binary, stage=stage)
                           if digest(binary) != os.environ["GA_WORKER_SHA"]:
                               print("GiteaActions failed: stage=worker reason=digest mismatch")
@@ -318,9 +349,9 @@ jobs:
                           binary.chmod(0o700)
                           stage = "execute"
                           task = plan["Native"]
-                          task.update(Gateway=gateway, Ticket=ticket, Key=key, Image=plan["Image"])
+                          task.update(Gateway=gateway, Ticket=ticket, Key=key, Image=plan["Image"], Platform=platform)
                           code = subprocess.run([str(binary)], input=json.dumps(task).encode(),
-                                                env={"PATH": os.environ["PATH"], "HOME": temp},
+                                                env=worker_env(temp),
                                                 cwd=temp, stdout=subprocess.DEVNULL,
                                                 stderr=subprocess.DEVNULL).returncode
                           if code:
